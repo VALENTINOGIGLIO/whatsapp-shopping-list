@@ -103,6 +103,12 @@ export class WhatsAppClientWrapper {
     this._reconnectAttempts = 0;
     this._initializingPromise = null;
     this._authDb = null;
+    this._managedSocket = false;
+    this._saveCredsQueue = Promise.resolve();
+    this._qrWaiters = [];
+    this.recentEvents = [];
+    this.authStorage = null;
+    this.waVersion = null;
 
     if (this.client) {
       this.client.on('qr', (qr) => {
@@ -198,10 +204,49 @@ export class WhatsAppClientWrapper {
     };
   }
 
-  async requestPairingCode(phoneNumber) {
-    if (!this.sock) {
-      throw new Error('Socket not initialized');
+  getDiagnostics() {
+    return {
+      authStorage: this.authStorage,
+      waVersion: this.waVersion,
+      recentEvents: [...this.recentEvents]
+    };
+  }
+
+  _logEvent(msg) {
+    const entry = `${new Date().toISOString()} ${msg}`;
+    this.recentEvents.push(entry);
+    if (this.recentEvents.length > 15) {
+      this.recentEvents.shift();
     }
+  }
+
+  _resolveQrWaiters() {
+    while (this._qrWaiters.length > 0) {
+      const resolve = this._qrWaiters.shift();
+      try {
+        resolve(true);
+      } catch (_) {}
+    }
+  }
+
+  _waitForQrReady(timeoutMs = 15000) {
+    if (this.status === 'QR_READY' && this.sock) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this._qrWaiters = this._qrWaiters.filter((fn) => fn !== onReady);
+        resolve(false);
+      }, timeoutMs);
+      const onReady = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      this._qrWaiters.push(onReady);
+    });
+  }
+
+  async requestPairingCode(phoneNumber) {
     if (this.getStatus() === 'READY') {
       throw new Error('Client already connected');
     }
@@ -209,7 +254,27 @@ export class WhatsAppClientWrapper {
     if (cleanPhone.length < 8) {
       throw new Error('Numero di telefono non valido');
     }
+
+    if (!this._managedSocket && this.sock) {
+      const code = await this.sock.requestPairingCode(cleanPhone);
+      return code;
+    }
+
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    this._logEvent('Pairing requested: resetting auth and opening fresh socket');
+    await this.clearAuthState();
+    await this.initialize({ forceFresh: true });
+
+    const ready = await this._waitForQrReady(15000);
+    if (!ready || !this.sock) {
+      throw new Error('Socket not ready for pairing (timeout)');
+    }
+
     const code = await this.sock.requestPairingCode(cleanPhone);
+    this._logEvent('Pairing code issued');
     return code;
   }
 
@@ -492,7 +557,10 @@ export class WhatsAppClientWrapper {
 
     if (db && typeof db.collection === 'function') {
       try {
-        const snapshot = await db.collection('whatsapp_auth').get();
+        const collRef = db.collection('whatsapp_auth');
+        const snapshot = typeof collRef.select === 'function'
+          ? await collRef.select().get()
+          : await collRef.get();
         if (snapshot && !snapshot.empty && Array.isArray(snapshot.docs)) {
           const batchSize = 500;
           const docs = snapshot.docs;
@@ -502,6 +570,7 @@ export class WhatsAppClientWrapper {
             await batch.commit();
           }
           console.log(`🔄 [Auth] Cancellate ${docs.length} credenziali auth da Firestore (whatsapp_auth)`);
+          this._logEvent(`Cleared ${docs.length} Firestore auth docs`);
         }
       } catch (e) {
         console.error('🔄 [Auth] Errore cancellando auth da Firestore:', e.message);
@@ -517,8 +586,12 @@ export class WhatsAppClientWrapper {
     }
   }
 
-  async initialize() {
-    if (this._initializingPromise) {
+  async initialize(options = {}) {
+    if (options?.forceFresh) {
+      if (this._initializingPromise) {
+        await this._initializingPromise.catch(() => {});
+      }
+    } else if (this._initializingPromise) {
       return this._initializingPromise;
     }
     this._initializingPromise = this._doInitialize().finally(() => {
@@ -533,6 +606,7 @@ export class WhatsAppClientWrapper {
       this._reconnectTimer = null;
     }
     this.status = 'INITIALIZING';
+    this._logEvent('Initializing WhatsApp socket');
     if (!this._signalsRegistered && typeof process !== 'undefined') {
       this._signalsRegistered = true;
       process.on('SIGTERM', () => this.shutdown('SIGTERM'));
@@ -549,11 +623,13 @@ export class WhatsAppClientWrapper {
     
     if (db && typeof db.collection === 'function') {
       this._authDb = db;
+      this.authStorage = 'firestore';
       console.log('📦 [Auth] Using Firestore to save WhatsApp session');
       const auth = await useFirestoreAuthState(db, 'whatsapp_auth');
       state = auth.state;
       saveCreds = auth.saveCreds;
     } else {
+      this.authStorage = 'local';
       console.log('📁 [Auth] Using Local Files to save WhatsApp session');
       const auth = await useMultiFileAuthState('auth_info_baileys');
       state = auth.state;
@@ -561,9 +637,11 @@ export class WhatsAppClientWrapper {
     }
 
     const version = await this._resolveWaVersion();
+    this.waVersion = version ? version.join('.') : 'default';
     if (version) {
-      console.log(`🌐 [WhatsApp] Using WA Web version: ${version.join('.')}`);
+      console.log(`🌐 [WhatsApp] Using WA Web version: ${this.waVersion}`);
     }
+    this._logEvent(`Auth=${this.authStorage}, WA=${this.waVersion}`);
 
     const logger = pino({ level: 'warn' });
 
@@ -586,9 +664,19 @@ export class WhatsAppClientWrapper {
       syncFullHistory: false,
       ...(version ? { version } : {})
     });
+    this._managedSocket = true;
     this.sock = sock;
 
-    sock.ev.on('creds.update', saveCreds);
+    const safeSaveCreds = () => {
+      this._saveCredsQueue = this._saveCredsQueue
+        .then(() => saveCreds())
+        .catch((err) => {
+          console.error('⚠️ [Auth] saveCreds error:', err.message);
+        });
+      return this._saveCredsQueue;
+    };
+
+    sock.ev.on('creds.update', safeSaveCreds);
 
     sock.ev.on('connection.update', async (update) => {
       if (sock !== this.sock) return;
@@ -601,6 +689,8 @@ export class WhatsAppClientWrapper {
         this._reconnectAttempts = 0;
         this.qrCode = qr;
         this.qrCodeDataURL = await qrcode.toDataURL(qr);
+        this._logEvent('QR_READY');
+        this._resolveQrWaiters();
       }
 
       if (connection === 'close') {
@@ -609,6 +699,7 @@ export class WhatsAppClientWrapper {
         const errMsg = lastDisconnect?.error?.message || String(lastDisconnect?.error || 'Connection closed');
         this.lastDisconnectCode = statusCode;
         this.lastError = errMsg;
+        this._logEvent(`DISCONNECTED code=${statusCode} reason=${errMsg}`);
         
         if (this.sock === sock) {
           try {
@@ -619,6 +710,8 @@ export class WhatsAppClientWrapper {
           } catch (_) {}
           this.sock = null;
         }
+
+        await this._saveCredsQueue.catch(() => {});
 
         if (this._isShuttingDown) {
           console.log('🛑 [WhatsApp] Shutting down, skipping reconnect.');
@@ -671,6 +764,7 @@ export class WhatsAppClientWrapper {
         this._reconnectAttempts = 0;
         this.qrCode = null;
         this.qrCodeDataURL = null;
+        this._logEvent('READY');
         console.log('✅ [WhatsApp] Connected successfully!');
       }
     });

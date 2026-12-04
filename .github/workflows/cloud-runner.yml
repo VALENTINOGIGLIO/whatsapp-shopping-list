@@ -43,15 +43,15 @@ jobs:
             exit 0
           fi
 
-          # 2. Check if Render primary instance is active and READY
+          # 2. Check if Render primary instance is active (READY, QR_READY, or INITIALIZING)
           RENDER_CODE=$(curl -s -o /tmp/render_health.json -w "%{http_code}" --max-time 10 https://whatsapp-shopping-list.onrender.com/health || echo "000")
           if [ "$RENDER_CODE" = "200" ]; then
-            if grep -q '"status":"READY"' /tmp/render_health.json || grep -q '"whatsappStatus":"READY"' /tmp/render_health.json; then
-              echo "✅ Render primary instance is active and READY. Skipping cloud backup."
+            if grep -q '"status":"READY"' /tmp/render_health.json || grep -q '"whatsappStatus":"READY"' /tmp/render_health.json || grep -q '"whatsappStatus":"QR_READY"' /tmp/render_health.json || grep -q '"whatsappStatus":"INITIALIZING"' /tmp/render_health.json; then
+              echo "✅ Render primary instance is active (READY/QR_READY/INITIALIZING). Skipping cloud backup."
               echo "should_run=false" >> "$GITHUB_OUTPUT"
               exit 0
             else
-              echo "ℹ️ Render returned 200 but WhatsApp status is not READY. Cloud backup runner will start."
+              echo "ℹ️ Render returned 200 but WhatsApp status is not active. Cloud backup runner will start."
             fi
           else
             echo "ℹ️ Render primary instance is suspended/offline (HTTP $RENDER_CODE). Cloud backup runner will start."

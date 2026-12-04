@@ -52,10 +52,14 @@ export function createWebServer(options = {}) {
     const status = resolveStatus(getStatus);
     let lastDisconnectCode = null;
     let lastError = null;
+    let diagnostics = null;
     if (typeof options.whatsappClient?.getLastError === 'function') {
       const errInfo = options.whatsappClient.getLastError();
       lastDisconnectCode = errInfo?.code ?? null;
       lastError = errInfo?.message ?? null;
+    }
+    if (typeof options.whatsappClient?.getDiagnostics === 'function') {
+      diagnostics = options.whatsappClient.getDiagnostics();
     }
     res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.status(200).json({
@@ -63,6 +67,7 @@ export function createWebServer(options = {}) {
       whatsappStatus: status,
       lastDisconnectCode,
       lastError,
+      diagnostics,
       uptime: process.uptime(),
       timestamp: new Date().toISOString()
     });
