@@ -103,6 +103,7 @@ export class WhatsAppClientWrapper {
     this._reconnectAttempts = 0;
     this._initializingPromise = null;
     this._authDb = null;
+    this._sessionsLoaded = false;
     this._managedSocket = false;
     this._saveCredsQueue = Promise.resolve();
     this._qrWaiters = [];
@@ -166,17 +167,26 @@ export class WhatsAppClientWrapper {
 
   async loadActiveSessions() {
     const PRIMARY_GROUP = process.env.PRIMARY_GROUP_ID || '120363410246350492@g.us';
+    if (this._sessionsLoaded) {
+      this.activeSessions.add(PRIMARY_GROUP);
+      return;
+    }
+    this._sessionsLoaded = true;
     try {
       if (this.shoppingListService && typeof this.shoppingListService.getActiveChatSessions === 'function') {
-        const loaded = await this.shoppingListService.getActiveChatSessions();
+        const loaded = await Promise.race([
+          this.shoppingListService.getActiveChatSessions(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('loadActiveSessions timeout')), 3000))
+        ]);
         if (Array.isArray(loaded)) {
           this.activeSessions = new Set(loaded);
+          this.activeSessions.add(PRIMARY_GROUP);
           console.log(`📋 [Sessions] Loaded ${this.activeSessions.size} active chat session(s):`, Array.from(this.activeSessions));
           return;
         }
       }
     } catch (err) {
-      console.error('⚠️ [Sessions] Failed to load active sessions from DB:', err.message);
+      console.warn('⚠️ [Sessions] Using default active sessions:', err.message);
     }
     this.activeSessions.add(PRIMARY_GROUP);
   }
@@ -546,40 +556,43 @@ export class WhatsAppClientWrapper {
     this.qrCode = null;
     this.qrCodeDataURL = null;
 
-    let db = this._authDb;
-    if (!db && this.shoppingListService?.db && typeof this.shoppingListService.db._getDb === 'function') {
-      try {
-        db = await this.shoppingListService.db._getDb();
-      } catch (e) {
-        console.warn('⚠️ [Auth] Could not access Firestore to clear auth:', e.message);
-      }
-    }
-
-    if (db && typeof db.collection === 'function') {
-      try {
-        const collRef = db.collection('whatsapp_auth');
-        const snapshot = typeof collRef.select === 'function'
-          ? await collRef.select().get()
-          : await collRef.get();
-        if (snapshot && !snapshot.empty && Array.isArray(snapshot.docs)) {
-          const batchSize = 500;
-          const docs = snapshot.docs;
-          for (let i = 0; i < docs.length; i += batchSize) {
-            const batch = db.batch();
-            docs.slice(i, i + batchSize).forEach((doc) => batch.delete(doc.ref || doc));
-            await batch.commit();
-          }
-          console.log(`🔄 [Auth] Cancellate ${docs.length} credenziali auth da Firestore (whatsapp_auth)`);
-          this._logEvent(`Cleared ${docs.length} Firestore auth docs`);
+    if (process.env.USE_FIRESTORE_AUTH === 'true') {
+      let db = this._authDb;
+      if (!db && this.shoppingListService?.db && typeof this.shoppingListService.db._getDb === 'function') {
+        try {
+          db = await this.shoppingListService.db._getDb();
+        } catch (e) {
+          console.warn('⚠️ [Auth] Could not access Firestore to clear auth:', e.message);
         }
-      } catch (e) {
-        console.error('🔄 [Auth] Errore cancellando auth da Firestore:', e.message);
+      }
+
+      if (db && typeof db.collection === 'function') {
+        try {
+          const collRef = db.collection('whatsapp_auth');
+          const snapshot = typeof collRef.select === 'function'
+            ? await collRef.select().get()
+            : await collRef.get();
+          if (snapshot && !snapshot.empty && Array.isArray(snapshot.docs)) {
+            const batchSize = 500;
+            const docs = snapshot.docs;
+            for (let i = 0; i < docs.length; i += batchSize) {
+              const batch = db.batch();
+              docs.slice(i, i + batchSize).forEach((doc) => batch.delete(doc.ref || doc));
+              await batch.commit();
+            }
+            console.log(`🔄 [Auth] Cancellate ${docs.length} credenziali auth da Firestore (whatsapp_auth)`);
+            this._logEvent(`Cleared ${docs.length} Firestore auth docs`);
+          }
+        } catch (e) {
+          console.error('🔄 [Auth] Errore cancellando auth da Firestore:', e.message);
+        }
       }
     }
 
     if (fs.existsSync('auth_info_baileys')) {
       try {
         fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+        this._logEvent('Cleared local auth_info_baileys');
       } catch (e) {
         console.warn('⚠️ [Auth] Could not remove local auth dir:', e.message);
       }
@@ -614,21 +627,24 @@ export class WhatsAppClientWrapper {
     }
     await this.loadActiveSessions();
 
-    let db = null;
-    if (this.shoppingListService.db && typeof this.shoppingListService.db._getDb === 'function') {
-      db = await this.shoppingListService.db._getDb();
-    }
-    
     let state, saveCreds;
-    
-    if (db && typeof db.collection === 'function') {
-      this._authDb = db;
-      this.authStorage = 'firestore';
-      console.log('📦 [Auth] Using Firestore to save WhatsApp session');
-      const auth = await useFirestoreAuthState(db, 'whatsapp_auth');
-      state = auth.state;
-      saveCreds = auth.saveCreds;
-    } else {
+
+    if (process.env.USE_FIRESTORE_AUTH === 'true') {
+      let db = null;
+      if (this.shoppingListService.db && typeof this.shoppingListService.db._getDb === 'function') {
+        db = await this.shoppingListService.db._getDb();
+      }
+      if (db && typeof db.collection === 'function') {
+        this._authDb = db;
+        this.authStorage = 'firestore';
+        console.log('📦 [Auth] Using Firestore to save WhatsApp session');
+        const auth = await useFirestoreAuthState(db, 'whatsapp_auth');
+        state = auth.state;
+        saveCreds = auth.saveCreds;
+      }
+    }
+
+    if (!state) {
       this.authStorage = 'local';
       console.log('📁 [Auth] Using Local Files to save WhatsApp session');
       const auth = await useMultiFileAuthState('auth_info_baileys');
@@ -736,9 +752,10 @@ export class WhatsAppClientWrapper {
         }
 
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-        console.log(`❌ [WhatsApp] Connection closed (code: ${statusCode}, reason: ${errMsg}, loggedOut: ${isLoggedOut})`);
+        const hasIncompletePairing = !sock.authState?.creds?.account;
+        console.log(`❌ [WhatsApp] Connection closed (code: ${statusCode}, reason: ${errMsg}, loggedOut: ${isLoggedOut}, incomplete: ${hasIncompletePairing})`);
 
-        if (isLoggedOut) {
+        if (isLoggedOut || hasIncompletePairing) {
           this._reconnectAttempts = 0;
           await this.clearAuthState();
           if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
