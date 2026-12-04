@@ -199,5 +199,32 @@ describe('Unit Test: Express Web Server (src/web/server.js)', () => {
     assert.equal(badRes.status, 400);
     assert.deepEqual(await badRes.json(), { error: 'Phone number is required' });
   });
+
+  it('GET /pair uses POST /api/pair async script without GET reload trap', async () => {
+    const { server } = await startWebServer(0, {
+      whatsappClient: {
+        getStatus: () => 'QR_READY',
+        getQrCode: () => null,
+        requestPairingCode: async () => 'ABCD1234'
+      }
+    });
+    serverInstance = server;
+
+    const port = server.address().port;
+    const htmlRes = await fetch(`http://localhost:${port}/pair`);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('method="POST"'));
+    assert.ok(html.includes("fetch('/api/pair'"));
+    assert.equal(html.includes('method="GET" action="/pair"'), false);
+
+    const formRes = await fetch(`http://localhost:${port}/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'text/html' },
+      body: 'phone=393331234567'
+    });
+    assert.equal(formRes.status, 200);
+    const formHtml = await formRes.text();
+    assert.ok(formHtml.includes('ABCD-1234'));
+  });
 });
 

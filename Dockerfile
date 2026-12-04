@@ -7,6 +7,7 @@ WORKDIR /usr/src/app
 
 # Copy package definition files and install production dependencies
 COPY package*.json ./
+COPY scripts ./scripts
 RUN npm install --omit=dev
 
 # Copy application source code

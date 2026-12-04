@@ -1,5 +1,112 @@
 import express from 'express';
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatPairingCode(rawCode) {
+  return typeof rawCode === 'string' && rawCode.length === 8
+    ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
+    : rawCode;
+}
+
+function renderPairingCodeHtml(rawCode) {
+  const formattedCode = escapeHtml(formatPairingCode(rawCode));
+  return `
+        <!DOCTYPE html>
+        <html lang="it">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>WhatsApp Bot - Codice di Collegamento</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; background: #f0f2f5; text-align: center; padding: 40px 20px; margin: 0; }
+              .card { background: white; border-radius: 12px; padding: 32px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; box-sizing: border-box; }
+              .code { font-size: 38px; font-weight: bold; letter-spacing: 6px; color: #2e7d32; margin: 20px 0; background: #e8f5e9; padding: 14px; border-radius: 8px; }
+              .status-box { margin: 16px 0; padding: 12px; border-radius: 8px; background: #e3f2fd; color: #0d47a1; font-weight: bold; }
+              .status-box.ok { background: #e8f5e9; color: #1b5e20; }
+              .status-box.err { background: #ffebee; color: #c62828; }
+              ol { text-align: left; background: #f8f9fa; padding: 16px 24px; border-radius: 8px; line-height: 1.6; }
+              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>🔑 Il tuo codice:</h1>
+              <div class="code">${formattedCode}</div>
+              <div id="liveStatus" class="status-box">⏳ In attesa che inserisci il codice su WhatsApp...</div>
+              <ol>
+                <li>Apri <strong>WhatsApp</strong> sul tuo telefono</li>
+                <li>Vai in <strong>Impostazioni / Menu</strong> &gt; <strong>Dispositivi collegati</strong> &gt; <strong>Collega un dispositivo</strong></li>
+                <li>Seleziona <strong>Collega invece con il numero di telefono</strong> e inserisci questo codice</li>
+              </ol>
+              <a class="link" href="/qr">Verifica stato connessione</a>
+            </div>
+            <script>
+              (function () {
+                const statusEl = document.getElementById('liveStatus');
+                let polling = true;
+                async function poll() {
+                  if (!polling) return;
+                  try {
+                    const res = await fetch('/health', { cache: 'no-store' });
+                    if (res.ok) {
+                      const data = await res.json();
+                      if (data.whatsappStatus === 'READY') {
+                        statusEl.className = 'status-box ok';
+                        statusEl.textContent = '✅ Connesso! Il bot è ora attivo.';
+                        polling = false;
+                        return;
+                      }
+                      const pErr = data.diagnostics && data.diagnostics.lastPairing && data.diagnostics.lastPairing.error;
+                      if (pErr) {
+                        statusEl.className = 'status-box err';
+                        statusEl.textContent = '⚠️ Errore pairing: ' + pErr;
+                      } else if (data.whatsappStatus === 'DISCONNECTED' && data.lastDisconnectCode) {
+                        statusEl.className = 'status-box err';
+                        statusEl.textContent = '⚠️ Disconnesso (codice ' + data.lastDisconnectCode + ')';
+                      }
+                    }
+                  } catch (_) {}
+                }
+                setInterval(poll, 3000);
+              })();
+            </script>
+          </body>
+        </html>
+      `;
+}
+
+function renderPairingErrorHtml(message) {
+  return `
+        <!DOCTYPE html>
+        <html lang="it">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Errore Collegamento</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; background: #ffebee; text-align: center; padding: 50px 20px; margin: 0; }
+              .card { background: white; border-radius: 12px; padding: 40px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; box-sizing: border-box; }
+              h1 { color: #c62828; }
+              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Errore</h1>
+              <p>${escapeHtml(message)}</p>
+              <a class="link" href="/pair">Riprova</a>
+            </div>
+          </body>
+        </html>
+      `;
+}
+
 function resolveStatus(getStatus) {
   if (typeof getStatus === 'function') {
     return getStatus();
@@ -292,24 +399,127 @@ export function createWebServer(options = {}) {
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <title>WhatsApp Bot - Collega con Numero</title>
             <style>
-              body { font-family: system-ui, -apple-system, sans-serif; background: #f0f2f5; text-align: center; padding: 50px 20px; margin: 0; }
-              .card { background: white; border-radius: 12px; padding: 40px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; }
+              body { font-family: system-ui, -apple-system, sans-serif; background: #f0f2f5; text-align: center; padding: 40px 20px; margin: 0; }
+              .card { background: white; border-radius: 12px; padding: 32px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; box-sizing: border-box; }
               input { padding: 12px; font-size: 16px; margin: 12px 0; width: 100%; box-sizing: border-box; border: 1px solid #ccc; border-radius: 6px; }
-              button { padding: 12px 24px; font-size: 16px; background: #2e7d32; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; }
+              button { padding: 12px 24px; font-size: 16px; background: #2e7d32; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; width: 100%; }
+              button:disabled { background: #9e9e9e; cursor: wait; }
               .hint { color: #555; font-size: 14px; }
-              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; }
+              .warn { color: #e65100; background: #fff3e0; padding: 8px 12px; border-radius: 6px; font-size: 13px; margin: 8px 0; display: none; text-align: left; }
+              .err-box { color: #c62828; background: #ffebee; padding: 12px; border-radius: 8px; margin: 16px 0; display: none; text-align: left; }
+              .result-box { display: none; margin-top: 16px; }
+              .code { font-size: 38px; font-weight: bold; letter-spacing: 6px; color: #2e7d32; margin: 16px 0; background: #e8f5e9; padding: 14px; border-radius: 8px; }
+              .status-box { margin: 12px 0; padding: 12px; border-radius: 8px; background: #e3f2fd; color: #0d47a1; font-weight: bold; }
+              .status-box.ok { background: #e8f5e9; color: #1b5e20; }
+              .status-box.err { background: #ffebee; color: #c62828; }
+              ol { text-align: left; background: #f8f9fa; padding: 16px 24px; border-radius: 8px; line-height: 1.6; }
+              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; font-weight: bold; }
             </style>
           </head>
           <body>
             <div class="card">
               <h1>🔗 Collega con Numero</h1>
               <p class="hint">Inserisci il numero con prefisso internazionale senza + (es. 393331234567)</p>
-              <form method="GET" action="/pair">
-                <input type="text" name="phone" placeholder="es. 393331234567" required />
-                <button type="submit">Richiedi Codice</button>
+              <form id="pairForm" method="POST" action="/pair">
+                <input id="phoneInput" type="tel" name="phone" placeholder="es. 393331234567" autocomplete="tel" required />
+                <div id="phoneWarn" class="warn">⚠️ Sembra mancare il prefisso internazionale (es. <strong>39</strong> per l'Italia).</div>
+                <button id="submitBtn" type="submit">Richiedi Codice</button>
               </form>
+              <div id="errBox" class="err-box"></div>
+              <div id="pairResult" class="result-box">
+                <p id="usedPhone" class="hint"></p>
+                <div id="codeDisplay" class="code"></div>
+                <div id="liveStatus" class="status-box">⏳ In attesa che inserisci il codice su WhatsApp...</div>
+                <ol>
+                  <li>Apri <strong>WhatsApp</strong> sul tuo telefono</li>
+                  <li>Vai in <strong>Impostazioni / Menu</strong> &gt; <strong>Dispositivi collegati</strong> &gt; <strong>Collega un dispositivo</strong></li>
+                  <li>Seleziona <strong>Collega invece con il numero di telefono</strong> e inserisci questo codice</li>
+                </ol>
+              </div>
               <a class="link" href="/qr">Torna al QR Code</a>
             </div>
+            <script>
+              (function () {
+                const form = document.getElementById('pairForm');
+                const input = document.getElementById('phoneInput');
+                const warn = document.getElementById('phoneWarn');
+                const btn = document.getElementById('submitBtn');
+                const errBox = document.getElementById('errBox');
+                const resultBox = document.getElementById('pairResult');
+                const codeDisplay = document.getElementById('codeDisplay');
+                const usedPhone = document.getElementById('usedPhone');
+                const statusEl = document.getElementById('liveStatus');
+                let pollTimer = null;
+
+                function checkPrefix() {
+                  const digits = (input.value || '').replace(/\\D/g, '').replace(/^00/, '');
+                  const looksItalianNoPrefix = digits.length === 10 && digits.startsWith('3');
+                  warn.style.display = looksItalianNoPrefix ? 'block' : 'none';
+                }
+                input.addEventListener('input', checkPrefix);
+
+                function startPolling() {
+                  if (pollTimer) clearInterval(pollTimer);
+                  pollTimer = setInterval(async () => {
+                    try {
+                      const res = await fetch('/health', { cache: 'no-store' });
+                      if (!res.ok) return;
+                      const data = await res.json();
+                      if (data.whatsappStatus === 'READY') {
+                        statusEl.className = 'status-box ok';
+                        statusEl.textContent = '✅ Connesso! Il bot è ora attivo.';
+                        clearInterval(pollTimer);
+                        pollTimer = null;
+                        return;
+                      }
+                      const pErr = data.diagnostics && data.diagnostics.lastPairing && data.diagnostics.lastPairing.error;
+                      if (pErr) {
+                        statusEl.className = 'status-box err';
+                        statusEl.textContent = '⚠️ Errore: ' + pErr;
+                      } else if (data.whatsappStatus === 'DISCONNECTED' && data.lastDisconnectCode) {
+                        statusEl.className = 'status-box err';
+                        statusEl.textContent = '⚠️ Disconnesso (codice ' + data.lastDisconnectCode + ')';
+                      }
+                    } catch (_) {}
+                  }, 3000);
+                }
+
+                form.addEventListener('submit', async (e) => {
+                  e.preventDefault();
+                  errBox.style.display = 'none';
+                  const rawPhone = input.value || '';
+                  const digits = rawPhone.replace(/\\D/g, '').replace(/^00/, '');
+                  btn.disabled = true;
+                  btn.textContent = 'Generazione codice...';
+                  try {
+                    const res = await fetch('/api/pair', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                      body: JSON.stringify({ phone: rawPhone })
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.code) {
+                      throw new Error(data.error || ('HTTP ' + res.status));
+                    }
+                    const formatted = data.code.length === 8
+                      ? data.code.slice(0, 4) + '-' + data.code.slice(4)
+                      : data.code;
+                    codeDisplay.textContent = formatted;
+                    usedPhone.textContent = 'Numero inviato: +' + digits;
+                    statusEl.className = 'status-box';
+                    statusEl.textContent = '⏳ In attesa che inserisci il codice su WhatsApp...';
+                    resultBox.style.display = 'block';
+                    startPolling();
+                  } catch (err) {
+                    errBox.textContent = '❌ ' + (err.message || err);
+                    errBox.style.display = 'block';
+                  } finally {
+                    btn.disabled = false;
+                    btn.textContent = 'Richiedi Codice';
+                  }
+                });
+              })();
+            </script>
           </body>
         </html>
       `);
@@ -320,69 +530,19 @@ export function createWebServer(options = {}) {
         throw new Error('WhatsApp Client non disponibile');
       }
       const rawCode = await options.whatsappClient.requestPairingCode(phone);
-      const formattedCode = typeof rawCode === 'string' && rawCode.length === 8
-        ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
-        : rawCode;
-
-      return res.status(200).send(`
-        <!DOCTYPE html>
-        <html lang="it">
-          <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>WhatsApp Bot - Codice di Collegamento</title>
-            <style>
-              body { font-family: system-ui, -apple-system, sans-serif; background: #f0f2f5; text-align: center; padding: 50px 20px; margin: 0; }
-              .card { background: white; border-radius: 12px; padding: 40px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; }
-              .code { font-size: 40px; font-weight: bold; letter-spacing: 6px; color: #2e7d32; margin: 20px 0; background: #e8f5e9; padding: 14px; border-radius: 8px; }
-              ol { text-align: left; background: #f8f9fa; padding: 16px 24px; border-radius: 8px; line-height: 1.6; }
-              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; font-weight: bold; }
-            </style>
-          </head>
-          <body>
-            <div class="card">
-              <h1>🔑 Il tuo codice:</h1>
-              <div class="code">${formattedCode}</div>
-              <ol>
-                <li>Apri <strong>WhatsApp</strong> sul tuo telefono</li>
-                <li>Vai in <strong>Impostazioni / Menu</strong> > <strong>Dispositivi collegati</strong> > <strong>Collega un dispositivo</strong></li>
-                <li>Seleziona <strong>Collega invece con il numero di telefono</strong> e inserisci questo codice</li>
-              </ol>
-              <a class="link" href="/qr">Verifica stato connessione</a>
-            </div>
-          </body>
-        </html>
-      `);
+      return res.status(200).send(renderPairingCodeHtml(rawCode));
     } catch (err) {
-      return res.status(400).send(`
-        <!DOCTYPE html>
-        <html lang="it">
-          <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>Errore Collegamento</title>
-            <style>
-              body { font-family: system-ui, -apple-system, sans-serif; background: #ffebee; text-align: center; padding: 50px 20px; margin: 0; }
-              .card { background: white; border-radius: 12px; padding: 40px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; }
-              h1 { color: #c62828; }
-              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; font-weight: bold; }
-            </style>
-          </head>
-          <body>
-            <div class="card">
-              <h1>Errore</h1>
-              <p>${err.message}</p>
-              <a class="link" href="/pair">Riprova</a>
-            </div>
-          </body>
-        </html>
-      `);
+      return res.status(400).send(renderPairingErrorHtml(err.message));
     }
   });
 
   const handlePairPost = async (req, res) => {
+    const wantsHtml = !req.is('application/json') && (req.headers.accept || '').includes('text/html');
     const phone = req.body?.phone;
     if (!phone) {
+      if (wantsHtml) {
+        return res.status(400).set('Content-Type', 'text/html; charset=utf-8').send(renderPairingErrorHtml('Phone number is required'));
+      }
       return res.status(400).json({ error: 'Phone number is required' });
     }
     try {
@@ -390,8 +550,14 @@ export function createWebServer(options = {}) {
         throw new Error('WhatsApp Client non disponibile');
       }
       const code = await options.whatsappClient.requestPairingCode(phone);
+      if (wantsHtml) {
+        return res.status(200).set('Content-Type', 'text/html; charset=utf-8').send(renderPairingCodeHtml(code));
+      }
       return res.status(200).json({ code });
     } catch (err) {
+      if (wantsHtml) {
+        return res.status(400).set('Content-Type', 'text/html; charset=utf-8').send(renderPairingErrorHtml(err.message));
+      }
       return res.status(400).json({ error: err.message });
     }
   };

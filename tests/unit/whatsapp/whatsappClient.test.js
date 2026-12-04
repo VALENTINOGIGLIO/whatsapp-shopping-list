@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { DisconnectReason } from '@whiskeysockets/baileys';
 import { WhatsAppClientWrapper } from '../../../src/whatsapp/whatsappClient.js';
 import { ShoppingListService } from '../../../src/domain/ShoppingListService.js';
 import { MockDatabaseAdapter } from '../../../src/db/MockDatabaseAdapter.js';
@@ -429,6 +430,116 @@ describe('Unit Test: WhatsAppClientWrapper', () => {
 
     const resultText = await wrapper.handleIncomingMessage(mockMsg);
     assert.ok(resultText.includes('Primary database error'));
+  });
+
+  it('deduplicates QR_READY logs, preserves creds on 515 restartRequired, and clears incomplete 408', async () => {
+    const sockets = [];
+    let cleared = 0;
+    const service = new ShoppingListService(new MockDatabaseAdapter(), new MockBroadcaster());
+    const wrapper = new WhatsAppClientWrapper({
+      service,
+      showTerminalQr: false,
+      localAuthDir: `/tmp/wa_shop_test_${Date.now()}`,
+      reconnectBaseDelayMs: 10,
+      reconnectMaxDelayMs: 50,
+      fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 1057415513], isLatest: true }),
+      useMultiFileAuthState: async () => ({ state: { creds: {}, keys: {} }, saveCreds: async () => {} }),
+      makeWASocket: (cfg) => {
+        const ev = new EventEmitter();
+        const sock = {
+          ev,
+          cfg,
+          authState: { creds: {} },
+          ws: { close() {} },
+          end() {},
+          requestPairingCode: async () => 'PAIR1234'
+        };
+        sockets.push(sock);
+        return sock;
+      }
+    });
+    wrapper.clearAuthState = async () => {
+      cleared += 1;
+    };
+
+    await wrapper.initialize();
+    sockets[0].ev.emit('connection.update', { qr: 'qr-1' });
+    await new Promise((r) => setTimeout(r, 15));
+    sockets[0].ev.emit('connection.update', { qr: 'qr-2' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const diag = wrapper.getDiagnostics();
+    assert.equal(diag.baileysPatched, true);
+    assert.equal(diag.qrCount, 2);
+    assert.equal(diag.recentEvents.filter((e) => e.endsWith(' QR_READY')).length, 1);
+
+    // 515 restartRequired with registered creds must NOT clear auth
+    sockets[0].authState.creds.registered = true;
+    sockets[0].ev.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.restartRequired }, message: 'restart required' } }
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(cleared, 0);
+    assert.equal(sockets.length, 2);
+
+    // 408 without account or registered clears auth
+    sockets[1].ev.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 408 }, message: 'QR refs attempts ended' } }
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(cleared, 1);
+
+    if (wrapper._reconnectTimer) clearTimeout(wrapper._reconnectTimer);
+  });
+
+  it('rejects concurrent requestPairingCode calls and records pairing diagnostics on error', async () => {
+    const service = new ShoppingListService(new MockDatabaseAdapter(), new MockBroadcaster());
+    let releasePairing;
+    let notifyPairingStarted;
+    const pairingStarted = new Promise((r) => { notifyPairingStarted = r; });
+    const wrapper = new WhatsAppClientWrapper({
+      service,
+      showTerminalQr: false,
+      localAuthDir: `/tmp/wa_shop_pair_${Date.now()}`,
+      fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 1057415513], isLatest: true }),
+      useMultiFileAuthState: async () => ({ state: { creds: {}, keys: {} }, saveCreds: async () => {} }),
+      makeWASocket: () => {
+        const ev = new EventEmitter();
+        const sock = {
+          ev,
+          authState: { creds: {} },
+          ws: { close() {} },
+          end() {},
+          requestPairingCode: () => {
+            notifyPairingStarted();
+            return new Promise((_, reject) => {
+              releasePairing = () => reject(new Error('400 bad-request'));
+            });
+          }
+        };
+        setTimeout(() => ev.emit('connection.update', { qr: 'ready-for-pair' }), 5);
+        return sock;
+      }
+    });
+    wrapper.clearAuthState = async () => {};
+
+    await wrapper.initialize();
+    const first = wrapper.requestPairingCode('393331234567');
+    await pairingStarted;
+    await assert.rejects(
+      wrapper.requestPairingCode('393331234567'),
+      { message: 'Richiesta codice già in corso, attendi qualche secondo' }
+    );
+    await assert.rejects(
+      wrapper.requestPairingCode('03331234567'),
+      { message: /prefisso internazionale/ }
+    );
+    releasePairing();
+    await assert.rejects(first, { message: '400 bad-request' });
+    assert.equal(wrapper.getDiagnostics().lastPairing.status, 'error');
+    assert.equal(wrapper.getDiagnostics().lastPairing.error, '400 bad-request');
   });
 });
 

@@ -4,7 +4,8 @@ import {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestWaWebVersion,
-  fetchLatestBaileysVersion
+  fetchLatestBaileysVersion,
+  Browsers
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { ShoppingListService } from '../domain/ShoppingListService.js';
@@ -16,6 +17,7 @@ import qrcode from 'qrcode';
 import { createWebServer } from '../web/server.js';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+import { verifyBaileysPatched } from '../../scripts/patch-baileys.mjs';
 
 export function extractMessageText(msg) {
   if (!msg) return null;
@@ -90,6 +92,13 @@ export class WhatsAppClientWrapper {
       ? Boolean(options.defaultActive)
       : (options.client ? true : false);
     this.showTerminalQr = options.showTerminalQr !== false;
+    this.localAuthDir = options.localAuthDir || 'auth_info_baileys';
+    this._makeWASocket = options.makeWASocket || makeWASocket;
+    this._useMultiFileAuthState = options.useMultiFileAuthState || useMultiFileAuthState;
+    this._fetchLatestWaWebVersion = options.fetchLatestWaWebVersion || fetchLatestWaWebVersion;
+    this._fetchLatestBaileysVersion = options.fetchLatestBaileysVersion || fetchLatestBaileysVersion;
+    this._reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 3000;
+    this._reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 30000;
     this.shoppingListService = options.service || options.shoppingListService || new ShoppingListService(new FirestoreAdapter());
     this.sock = null;
     this.client = options.client || null;
@@ -107,9 +116,13 @@ export class WhatsAppClientWrapper {
     this._managedSocket = false;
     this._saveCredsQueue = Promise.resolve();
     this._qrWaiters = [];
+    this._pairingPromise = null;
     this.recentEvents = [];
     this.authStorage = null;
     this.waVersion = null;
+    this.lastPairing = null;
+    this._qrCount = 0;
+    this.baileysPatched = verifyBaileysPatched().patched;
 
     if (this.client) {
       this.client.on('qr', (qr) => {
@@ -218,6 +231,9 @@ export class WhatsAppClientWrapper {
     return {
       authStorage: this.authStorage,
       waVersion: this.waVersion,
+      baileysPatched: this.baileysPatched,
+      qrCount: this._qrCount,
+      lastPairing: this.lastPairing,
       recentEvents: [...this.recentEvents]
     };
   }
@@ -264,28 +280,66 @@ export class WhatsAppClientWrapper {
     if (cleanPhone.length < 8) {
       throw new Error('Numero di telefono non valido');
     }
+    if (cleanPhone.startsWith('0')) {
+      throw new Error('Inserisci il prefisso internazionale (es. 39... senza + e senza 0 iniziale)');
+    }
 
     if (!this._managedSocket && this.sock) {
       const code = await this.sock.requestPairingCode(cleanPhone);
       return code;
     }
 
-    if (this._reconnectTimer) {
-      clearTimeout(this._reconnectTimer);
-      this._reconnectTimer = null;
-    }
-    this._logEvent('Pairing requested: resetting auth and opening fresh socket');
-    await this.clearAuthState();
-    await this.initialize({ forceFresh: true });
-
-    const ready = await this._waitForQrReady(15000);
-    if (!ready || !this.sock) {
-      throw new Error('Socket not ready for pairing (timeout)');
+    if (this._pairingPromise) {
+      throw new Error('Richiesta codice già in corso, attendi qualche secondo');
     }
 
-    const code = await this.sock.requestPairingCode(cleanPhone);
-    this._logEvent('Pairing code issued');
-    return code;
+    const phoneLast4 = cleanPhone.slice(-4);
+    this.lastPairing = {
+      timestamp: new Date().toISOString(),
+      phoneLast4,
+      status: 'requested',
+      error: null
+    };
+
+    this._pairingPromise = (async () => {
+      try {
+        if (this._reconnectTimer) {
+          clearTimeout(this._reconnectTimer);
+          this._reconnectTimer = null;
+        }
+        this._logEvent(`Pairing requested (***${phoneLast4}): resetting auth and opening fresh socket`);
+        await this.clearAuthState();
+        await this.initialize({ forceFresh: true });
+
+        const ready = await this._waitForQrReady(15000);
+        if (!ready || !this.sock) {
+          throw new Error('Socket not ready for pairing (timeout)');
+        }
+
+        const code = await this.sock.requestPairingCode(cleanPhone);
+        this.lastPairing = {
+          ...this.lastPairing,
+          status: 'issued',
+          issuedAt: new Date().toISOString(),
+          error: null
+        };
+        this._logEvent('Pairing code issued (server accepted)');
+        return code;
+      } catch (err) {
+        this.lastPairing = {
+          ...this.lastPairing,
+          status: 'error',
+          failedAt: new Date().toISOString(),
+          error: err.message
+        };
+        this._logEvent(`Pairing error: ${err.message}`);
+        throw err;
+      } finally {
+        this._pairingPromise = null;
+      }
+    })();
+
+    return this._pairingPromise;
   }
 
   isReady() {
@@ -534,7 +588,7 @@ export class WhatsAppClientWrapper {
 
   async _resolveWaVersion() {
     try {
-      const waWeb = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5000) });
+      const waWeb = await this._fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5000) });
       if (waWeb?.isLatest && Array.isArray(waWeb.version)) {
         return waWeb.version;
       }
@@ -542,7 +596,7 @@ export class WhatsAppClientWrapper {
       // Fallback below
     }
     try {
-      const baileysVer = await fetchLatestBaileysVersion({ signal: AbortSignal.timeout(5000) });
+      const baileysVer = await this._fetchLatestBaileysVersion({ signal: AbortSignal.timeout(5000) });
       if (baileysVer?.isLatest && Array.isArray(baileysVer.version)) {
         return baileysVer.version;
       }
@@ -589,10 +643,10 @@ export class WhatsAppClientWrapper {
       }
     }
 
-    if (fs.existsSync('auth_info_baileys')) {
+    if (this.localAuthDir && fs.existsSync(this.localAuthDir)) {
       try {
-        fs.rmSync('auth_info_baileys', { recursive: true, force: true });
-        this._logEvent('Cleared local auth_info_baileys');
+        fs.rmSync(this.localAuthDir, { recursive: true, force: true });
+        this._logEvent(`Cleared local ${this.localAuthDir}`);
       } catch (e) {
         console.warn('⚠️ [Auth] Could not remove local auth dir:', e.message);
       }
@@ -647,7 +701,7 @@ export class WhatsAppClientWrapper {
     if (!state) {
       this.authStorage = 'local';
       console.log('📁 [Auth] Using Local Files to save WhatsApp session');
-      const auth = await useMultiFileAuthState('auth_info_baileys');
+      const auth = await this._useMultiFileAuthState(this.localAuthDir);
       state = auth.state;
       saveCreds = auth.saveCreds;
     }
@@ -664,7 +718,6 @@ export class WhatsAppClientWrapper {
     // Clean up existing socket before creating a new one
     if (this.sock) {
       try {
-        this.sock.ev?.removeAllListeners?.('creds.update');
         this.sock.ev?.removeAllListeners?.('connection.update');
         this.sock.ev?.removeAllListeners?.('messages.upsert');
         this.sock.end?.();
@@ -673,8 +726,9 @@ export class WhatsAppClientWrapper {
       this.sock = null;
     }
 
-    const sock = makeWASocket({
+    const sock = this._makeWASocket({
       auth: state,
+      browser: Browsers.macOS('Chrome'),
       printQRInTerminal: this.showTerminalQr,
       logger,
       syncFullHistory: false,
@@ -699,14 +753,22 @@ export class WhatsAppClientWrapper {
       const { connection, lastDisconnect, qr } = update;
       
       if (qr) {
+        const wasQrReady = this.status === 'QR_READY';
         this.status = 'QR_READY';
         this.lastDisconnectCode = null;
         this.lastError = null;
         this._reconnectAttempts = 0;
+        this._qrCount += 1;
         this.qrCode = qr;
         this.qrCodeDataURL = await qrcode.toDataURL(qr);
-        this._logEvent('QR_READY');
+        if (!wasQrReady) {
+          this._logEvent('QR_READY');
+        }
         this._resolveQrWaiters();
+      }
+
+      if (update.isNewLogin) {
+        this._logEvent('PAIR_SUCCESS (isNewLogin)');
       }
 
       if (connection === 'close') {
@@ -716,18 +778,18 @@ export class WhatsAppClientWrapper {
         this.lastDisconnectCode = statusCode;
         this.lastError = errMsg;
         this._logEvent(`DISCONNECTED code=${statusCode} reason=${errMsg}`);
-        
+
+        await this._saveCredsQueue.catch(() => {});
+
         if (this.sock === sock) {
           try {
-            sock.ev?.removeAllListeners?.('creds.update');
+            sock.ev?.off?.('creds.update', safeSaveCreds);
             sock.ev?.removeAllListeners?.('connection.update');
             sock.ev?.removeAllListeners?.('messages.upsert');
             sock.ws?.close?.();
           } catch (_) {}
           this.sock = null;
         }
-
-        await this._saveCredsQueue.catch(() => {});
 
         if (this._isShuttingDown) {
           console.log('🛑 [WhatsApp] Shutting down, skipping reconnect.');
@@ -752,10 +814,12 @@ export class WhatsAppClientWrapper {
         }
 
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-        const hasIncompletePairing = !sock.authState?.creds?.account;
-        console.log(`❌ [WhatsApp] Connection closed (code: ${statusCode}, reason: ${errMsg}, loggedOut: ${isLoggedOut}, incomplete: ${hasIncompletePairing})`);
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+        const hasPairedCreds = Boolean(sock.authState?.creds?.account || sock.authState?.creds?.registered);
+        const hasIncompletePairing = !hasPairedCreds;
+        console.log(`❌ [WhatsApp] Connection closed (code: ${statusCode}, reason: ${errMsg}, loggedOut: ${isLoggedOut}, restartRequired: ${isRestartRequired}, incomplete: ${hasIncompletePairing})`);
 
-        if (isLoggedOut || hasIncompletePairing) {
+        if (isLoggedOut || (hasIncompletePairing && !isRestartRequired)) {
           this._reconnectAttempts = 0;
           await this.clearAuthState();
           if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
@@ -763,9 +827,17 @@ export class WhatsAppClientWrapper {
             this.initialize().catch(err => {
               console.error('❌ [WhatsApp] Reconnect after logout error:', err);
             });
-          }, 2000);
+          }, Math.min(2000, this._reconnectBaseDelayMs));
+        } else if (isRestartRequired && hasPairedCreds) {
+          this._reconnectAttempts = 0;
+          if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
+          this._reconnectTimer = setTimeout(() => {
+            this.initialize().catch(err => {
+              console.error('❌ [WhatsApp] Reconnect after restartRequired error:', err);
+            });
+          }, Math.min(1000, this._reconnectBaseDelayMs));
         } else {
-          const delay = Math.min(3000 * (2 ** this._reconnectAttempts), 30000);
+          const delay = Math.min(this._reconnectBaseDelayMs * (2 ** this._reconnectAttempts), this._reconnectMaxDelayMs);
           this._reconnectAttempts += 1;
           if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
           this._reconnectTimer = setTimeout(() => {
