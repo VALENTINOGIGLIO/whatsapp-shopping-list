@@ -49,10 +49,19 @@ export function createWebServer(options = {}) {
 
   const handleHealth = (req, res) => {
     const status = resolveStatus(getStatus);
+    let lastDisconnectCode = null;
+    let lastError = null;
+    if (typeof options.whatsappClient?.getLastError === 'function') {
+      const errInfo = options.whatsappClient.getLastError();
+      lastDisconnectCode = errInfo?.code ?? null;
+      lastError = errInfo?.message ?? null;
+    }
     res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.status(200).json({
       status: 'ok',
       whatsappStatus: status,
+      lastDisconnectCode,
+      lastError,
       uptime: process.uptime(),
       timestamp: new Date().toISOString()
     });
@@ -204,6 +213,35 @@ export function createWebServer(options = {}) {
       `);
     }
 
+    if (status === 'DISCONNECTED') {
+      const errInfo = typeof options.whatsappClient?.getLastError === 'function'
+        ? options.whatsappClient.getLastError()
+        : null;
+      return res.status(200).send(`
+        <!DOCTYPE html>
+        <html lang="it">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <meta http-equiv="refresh" content="5">
+            <title>WhatsApp Bot - Disconnesso</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; background: #fff3e0; text-align: center; padding: 50px 20px; margin: 0; }
+              .card { background: white; border-radius: 12px; padding: 40px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; }
+              .btn { display: inline-block; margin-top: 16px; padding: 10px 20px; background: #e65100; color: white; border-radius: 6px; text-decoration: none; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>⚠️ WhatsApp Disconnesso</h1>
+              <p>Riconnessione automatica in corso${errInfo?.code ? ` (codice ${errInfo.code})` : ''}...</p>
+              <a class="btn" href="/reconnect">Rigenera QR Code</a>
+            </div>
+          </body>
+        </html>
+      `);
+    }
+
     return res.status(200).send(`
       <!DOCTYPE html>
       <html lang="it">
@@ -243,7 +281,7 @@ export function createWebServer(options = {}) {
 
     const doPing = async () => {
       try {
-        const res = await fetch(EXTERNAL_URL);
+        const res = await fetch(EXTERNAL_URL, { signal: AbortSignal.timeout(10000) });
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
@@ -252,7 +290,7 @@ export function createWebServer(options = {}) {
       } catch (err) {
         console.error('🏓 [Keep-Alive] Ping esterno fallito, provo locale:', err.message);
         try {
-          await fetch(LOCAL_URL);
+          await fetch(LOCAL_URL, { signal: AbortSignal.timeout(5000) });
           console.log('🏓 [Keep-Alive] Ping locale OK (fallback)');
         } catch (e) {
           console.error('🏓 [Keep-Alive] Anche ping locale fallito:', e.message);
