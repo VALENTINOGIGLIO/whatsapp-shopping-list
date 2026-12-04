@@ -21,6 +21,7 @@ function resolveQrCode(getQrCode) {
 export function createWebServer(options = {}) {
   const app = express();
   app.use(express.json());
+  app.use(express.urlencoded({ extended: true }));
 
   const getStatus = options.getStatus || (options.whatsappClient
     ? () => {
@@ -207,6 +208,7 @@ export function createWebServer(options = {}) {
                 <li>Vai in <strong>Impostazioni / Menu</strong> > <strong>Dispositivi collegati</strong></li>
                 <li>Premi <strong>Collega un dispositivo</strong> e inquadra questo schermo</li>
               </ol>
+              <a class="link" href="/pair" style="display:inline-block;margin-top:16px;padding:10px 18px;background:#1976d2;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">Oppure collega con numero di telefono</a>
             </div>
           </body>
         </html>
@@ -267,6 +269,127 @@ export function createWebServer(options = {}) {
       </html>
     `);
   });
+
+  app.get('/pair', async (req, res) => {
+    res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.set('Content-Type', 'text/html; charset=utf-8');
+
+    const phone = req.query.phone;
+    if (!phone) {
+      return res.status(200).send(`
+        <!DOCTYPE html>
+        <html lang="it">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>WhatsApp Bot - Collega con Numero</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; background: #f0f2f5; text-align: center; padding: 50px 20px; margin: 0; }
+              .card { background: white; border-radius: 12px; padding: 40px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; }
+              input { padding: 12px; font-size: 16px; margin: 12px 0; width: 100%; box-sizing: border-box; border: 1px solid #ccc; border-radius: 6px; }
+              button { padding: 12px 24px; font-size: 16px; background: #2e7d32; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; }
+              .hint { color: #555; font-size: 14px; }
+              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>🔗 Collega con Numero</h1>
+              <p class="hint">Inserisci il numero con prefisso internazionale senza + (es. 393331234567)</p>
+              <form method="GET" action="/pair">
+                <input type="text" name="phone" placeholder="es. 393331234567" required />
+                <button type="submit">Richiedi Codice</button>
+              </form>
+              <a class="link" href="/qr">Torna al QR Code</a>
+            </div>
+          </body>
+        </html>
+      `);
+    }
+
+    try {
+      if (!options.whatsappClient || typeof options.whatsappClient.requestPairingCode !== 'function') {
+        throw new Error('WhatsApp Client non disponibile');
+      }
+      const rawCode = await options.whatsappClient.requestPairingCode(phone);
+      const formattedCode = typeof rawCode === 'string' && rawCode.length === 8
+        ? `${rawCode.slice(0, 4)}-${rawCode.slice(4)}`
+        : rawCode;
+
+      return res.status(200).send(`
+        <!DOCTYPE html>
+        <html lang="it">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>WhatsApp Bot - Codice di Collegamento</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; background: #f0f2f5; text-align: center; padding: 50px 20px; margin: 0; }
+              .card { background: white; border-radius: 12px; padding: 40px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; }
+              .code { font-size: 40px; font-weight: bold; letter-spacing: 6px; color: #2e7d32; margin: 20px 0; background: #e8f5e9; padding: 14px; border-radius: 8px; }
+              ol { text-align: left; background: #f8f9fa; padding: 16px 24px; border-radius: 8px; line-height: 1.6; }
+              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>🔑 Il tuo codice:</h1>
+              <div class="code">${formattedCode}</div>
+              <ol>
+                <li>Apri <strong>WhatsApp</strong> sul tuo telefono</li>
+                <li>Vai in <strong>Impostazioni / Menu</strong> > <strong>Dispositivi collegati</strong> > <strong>Collega un dispositivo</strong></li>
+                <li>Seleziona <strong>Collega invece con il numero di telefono</strong> e inserisci questo codice</li>
+              </ol>
+              <a class="link" href="/qr">Verifica stato connessione</a>
+            </div>
+          </body>
+        </html>
+      `);
+    } catch (err) {
+      return res.status(400).send(`
+        <!DOCTYPE html>
+        <html lang="it">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Errore Collegamento</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; background: #ffebee; text-align: center; padding: 50px 20px; margin: 0; }
+              .card { background: white; border-radius: 12px; padding: 40px; display: inline-block; box-shadow: 0 4px 16px rgba(0,0,0,0.1); max-width: 450px; width: 100%; }
+              h1 { color: #c62828; }
+              .link { display: inline-block; margin-top: 16px; color: #1976d2; text-decoration: none; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Errore</h1>
+              <p>${err.message}</p>
+              <a class="link" href="/pair">Riprova</a>
+            </div>
+          </body>
+        </html>
+      `);
+    }
+  });
+
+  const handlePairPost = async (req, res) => {
+    const phone = req.body?.phone;
+    if (!phone) {
+      return res.status(400).json({ error: 'Phone number is required' });
+    }
+    try {
+      if (!options.whatsappClient || typeof options.whatsappClient.requestPairingCode !== 'function') {
+        throw new Error('WhatsApp Client non disponibile');
+      }
+      const code = await options.whatsappClient.requestPairingCode(phone);
+      return res.status(200).json({ code });
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  };
+
+  app.post('/pair', handlePairPost);
+  app.post('/api/pair', handlePairPost);
 
   // --- Self-ping Keep-Alive ---
   // Render free tier spegne il server dopo 15 min di inattività HTTP.

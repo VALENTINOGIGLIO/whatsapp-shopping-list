@@ -198,6 +198,21 @@ export class WhatsAppClientWrapper {
     };
   }
 
+  async requestPairingCode(phoneNumber) {
+    if (!this.sock) {
+      throw new Error('Socket not initialized');
+    }
+    if (this.getStatus() === 'READY') {
+      throw new Error('Client already connected');
+    }
+    const cleanPhone = String(phoneNumber || '').replace(/\D/g, '').replace(/^00/, '');
+    if (cleanPhone.length < 8) {
+      throw new Error('Numero di telefono non valido');
+    }
+    const code = await this.sock.requestPairingCode(cleanPhone);
+    return code;
+  }
+
   isReady() {
     return this.getStatus() === 'READY';
   }
