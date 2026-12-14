@@ -3,10 +3,16 @@ import path from 'path';
 import zlib from 'zlib';
 import crypto from 'crypto';
 
-const DEFAULT_TIMEOUT_MS = 4000;
+const DEFAULT_TIMEOUT_MS = 10000;
 const CHUNK_SIZE = 650000; // ~650 KB per doc (safely below Firestore 1 MiB limit)
 const META_DOC_ID = 'snapshot_meta';
 const CHUNK_PREFIX = 'snapshot_chunk_';
+
+function isQuotaError(err) {
+  if (!err) return false;
+  const msg = String(err.message || err);
+  return err.code === 8 || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota exceeded');
+}
 
 function withTimeout(promise, timeoutMs = DEFAULT_TIMEOUT_MS, label = 'SNAPSHOT_TIMEOUT') {
   return Promise.race([
@@ -138,7 +144,9 @@ export class AuthSnapshotStore {
         updatedAt: meta.updatedAt || null
       };
     } catch (err) {
-      this._cooldownUntil = Date.now() + 15 * 60 * 1000;
+      if (isQuotaError(err)) {
+        this._cooldownUntil = Date.now() + 15 * 60 * 1000;
+      }
       this.stats.lastError = err.message;
       console.warn(`⚠️ [AuthSnapshot] Restore failed (${err.message})`);
       return { restored: false, reason: 'error', error: err.message };
@@ -231,7 +239,9 @@ export class AuthSnapshotStore {
         gzipBytes: metaPayload.gzipBytes
       };
     } catch (err) {
-      this._cooldownUntil = Date.now() + 15 * 60 * 1000;
+      if (isQuotaError(err)) {
+        this._cooldownUntil = Date.now() + 15 * 60 * 1000;
+      }
       this.stats.lastError = err.message;
       console.warn(`⚠️ [AuthSnapshot] Save failed (${err.message})`);
       return { saved: false, reason: 'error', error: err.message };
