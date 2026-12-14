@@ -2,6 +2,7 @@ import 'dotenv/config';
 import {
   makeWASocket,
   useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
   DisconnectReason,
   fetchLatestWaWebVersion,
   fetchLatestBaileysVersion,
@@ -807,8 +808,12 @@ export class WhatsAppClientWrapper {
       this.sock = null;
     }
 
+    const authConfig = state && typeof state.keys?.get === 'function'
+      ? { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) }
+      : state;
+
     const sock = this._makeWASocket({
-      auth: state,
+      auth: authConfig,
       browser: Browsers.macOS('Chrome'),
       printQRInTerminal: this.showTerminalQr,
       logger,
@@ -861,9 +866,10 @@ export class WhatsAppClientWrapper {
         this.status = 'DISCONNECTED';
         const statusCode = lastDisconnect?.error?.output?.statusCode ?? lastDisconnect?.error?.statusCode ?? null;
         const errMsg = lastDisconnect?.error?.message || String(lastDisconnect?.error || 'Connection closed');
+        const errDetail = lastDisconnect?.error?.data?.attrs?.type || lastDisconnect?.error?.data?.tag || null;
         this.lastDisconnectCode = statusCode;
-        this.lastError = errMsg;
-        this._logEvent(`DISCONNECTED code=${statusCode} reason=${errMsg}`);
+        this.lastError = errDetail ? `${errMsg} [${errDetail}]` : errMsg;
+        this._logEvent(`DISCONNECTED code=${statusCode} reason=${this.lastError}`);
 
         await this._saveCredsQueue.catch(() => {});
 

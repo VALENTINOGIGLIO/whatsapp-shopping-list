@@ -12,135 +12,15 @@ function resolveBaileysLibDir(baseDir = DEFAULT_BASE_DIR) {
 
 export const PATCHES = [
   {
-    id: 'socket-request-pairing-code-query-and-nonce',
+    id: 'socket-pairing-code-nonce-null-byte',
     relPath: path.join('Socket', 'socket.js'),
-    marker: "content: Buffer.alloc(1)",
-    find: `    const requestPairingCode = async (phoneNumber, customPairingCode) => {
-        const pairingCode = customPairingCode ?? bytesToCrockford(randomBytes(5));
-        if (customPairingCode && customPairingCode?.length !== 8) {
-            throw new Error('Custom pairing code must be exactly 8 chars');
-        }
-        authState.creds.pairingCode = pairingCode;
-        authState.creds.me = {
-            id: jidEncode(phoneNumber, 's.whatsapp.net'),
-            name: '~'
-        };
-        ev.emit('creds.update', authState.creds);
-        await sendNode({
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'set',
-                id: generateMessageTag(),
-                xmlns: 'md'
-            },
-            content: [
-                {
-                    tag: 'link_code_companion_reg',
-                    attrs: {
-                        jid: authState.creds.me.id,
-                        stage: 'companion_hello',
-                        should_show_push_notification: 'true'
-                    },
-                    content: [
-                        {
-                            tag: 'link_code_pairing_wrapped_companion_ephemeral_pub',
-                            attrs: {},
-                            content: await generatePairingKey()
-                        },
-                        {
-                            tag: 'companion_server_auth_key_pub',
-                            attrs: {},
-                            content: authState.creds.noiseKey.public
-                        },
-                        {
-                            tag: 'companion_platform_id',
-                            attrs: {},
-                            content: getCompanionPlatformId(browser)
-                        },
-                        {
-                            tag: 'companion_platform_display',
-                            attrs: {},
-                            content: \`\${browser[1]} (\${browser[0]})\`
-                        },
-                        {
-                            tag: 'link_code_pairing_nonce',
-                            attrs: {},
-                            content: '0'
-                        }
-                    ]
-                }
-            ]
-        });
-        return authState.creds.pairingCode;
-    };`,
-    replace: `    const requestPairingCode = async (phoneNumber, customPairingCode) => {
-        const pairingCode = customPairingCode ?? bytesToCrockford(randomBytes(5));
-        if (customPairingCode && customPairingCode?.length !== 8) {
-            throw new Error('Custom pairing code must be exactly 8 chars');
-        }
-        authState.creds.pairingCode = pairingCode;
-        const jid = jidEncode(phoneNumber, 's.whatsapp.net');
-        try {
-            const result = await query({
-                tag: 'iq',
-                attrs: {
-                    to: S_WHATSAPP_NET,
-                    type: 'set',
-                    xmlns: 'md'
-                },
-                content: [
-                    {
-                        tag: 'link_code_companion_reg',
-                        attrs: {
-                            jid,
-                            stage: 'companion_hello',
-                            should_show_push_notification: 'true'
-                        },
-                        content: [
-                            {
-                                tag: 'link_code_pairing_wrapped_companion_ephemeral_pub',
-                                attrs: {},
-                                content: await generatePairingKey()
-                            },
-                            {
-                                tag: 'companion_server_auth_key_pub',
-                                attrs: {},
-                                content: authState.creds.noiseKey.public
-                            },
-                            {
-                                tag: 'companion_platform_id',
-                                attrs: {},
-                                content: getCompanionPlatformId(browser)
-                            },
-                            {
-                                tag: 'companion_platform_display',
-                                attrs: {},
-                                content: \`\${browser[1]} (\${browser[0]})\`
-                            },
-                            {
-                                tag: 'link_code_pairing_nonce',
-                                attrs: {},
-                                content: Buffer.alloc(1)
-                            }
-                        ]
-                    }
-                ]
-            }, 15000);
-            if (!result) {
-                throw new Boom('Timed out waiting for pairing code response', { statusCode: DisconnectReason.timedOut });
-            }
-        }
-        catch (error) {
-            if (authState.creds.pairingCode === pairingCode) {
-                authState.creds.pairingCode = undefined;
-            }
-            throw error;
-        }
-        authState.creds.me = { id: jid, name: '~' };
-        ev.emit('creds.update', authState.creds);
-        return pairingCode;
-    };`
+    marker: 'content: Buffer.alloc(1)',
+    find: `                        tag: 'link_code_pairing_nonce',
+                        attrs: {},
+                        content: '0'`,
+    replace: `                        tag: 'link_code_pairing_nonce',
+                        attrs: {},
+                        content: Buffer.alloc(1)`
   },
   {
     id: 'socket-validate-connection-unregistered-pairing',
@@ -148,99 +28,6 @@ export const PATCHES = [
     marker: 'if (!creds.me || (!!creds.pairingCode && !creds.registered)) {',
     find: `        if (!creds.me) {`,
     replace: `        if (!creds.me || (!!creds.pairingCode && !creds.registered)) {`
-  },
-  {
-    id: 'socket-companion-reg-refresh-qr-rotation',
-    relPath: path.join('Socket', 'socket.js'),
-    marker: "ws.on('CB:notification,type:companion_reg_refresh'",
-    find: `    // QR gen
-    ws.on('CB:iq,type:set,pair-device', async (stanza) => {
-        const iq = {
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'result',
-                id: stanza.attrs.id
-            }
-        };
-        await sendNode(iq);
-        const pairDeviceNode = getBinaryNodeChild(stanza, 'pair-device');
-        const refNodes = getBinaryNodeChildren(pairDeviceNode, 'ref');
-        const noiseKeyB64 = Buffer.from(creds.noiseKey.public).toString('base64');
-        const identityKeyB64 = Buffer.from(creds.signedIdentityKey.public).toString('base64');
-        const advB64 = creds.advSecretKey;
-        let qrMs = qrTimeout || 60000; // time to let a QR live
-        const genPairQR = () => {
-            if (!ws.isOpen) {
-                return;
-            }
-            const refNode = refNodes.shift();
-            if (!refNode) {
-                void end(new Boom('QR refs attempts ended', { statusCode: DisconnectReason.timedOut }));
-                return;
-            }
-            const ref = refNode.content.toString('utf-8');
-            const qr = buildPairingQRData(ref, noiseKeyB64, identityKeyB64, advB64, browser);
-            ev.emit('connection.update', { qr });
-            qrTimer = setTimeout(genPairQR, qrMs);
-            qrMs = qrTimeout || 20000; // shorter subsequent qrs
-        };
-        genPairQR();
-    });`,
-    replace: `    let refreshPairingQR;
-    // QR gen
-    ws.on('CB:iq,type:set,pair-device', async (stanza) => {
-        const iq = {
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'result',
-                id: stanza.attrs.id
-            }
-        };
-        await sendNode(iq);
-        const pairDeviceNode = getBinaryNodeChild(stanza, 'pair-device');
-        const refNodes = getBinaryNodeChildren(pairDeviceNode, 'ref');
-        const noiseKeyB64 = Buffer.from(creds.noiseKey.public).toString('base64');
-        const identityKeyB64 = Buffer.from(creds.signedIdentityKey.public).toString('base64');
-        let currentRef;
-        refreshPairingQR = () => {
-            if (!ws.isOpen || !currentRef) {
-                return;
-            }
-            const qr = buildPairingQRData(currentRef, noiseKeyB64, identityKeyB64, creds.advSecretKey, browser);
-            ev.emit('connection.update', { qr });
-        };
-        let qrMs = qrTimeout || 60000; // time to let a QR live
-        const genPairQR = () => {
-            if (!ws.isOpen) {
-                return;
-            }
-            const refNode = refNodes.shift();
-            if (!refNode) {
-                void end(new Boom('QR refs attempts ended', { statusCode: DisconnectReason.timedOut }));
-                return;
-            }
-            currentRef = refNode.content.toString('utf-8');
-            const qr = buildPairingQRData(currentRef, noiseKeyB64, identityKeyB64, creds.advSecretKey, browser);
-            ev.emit('connection.update', { qr });
-            qrTimer = setTimeout(genPairQR, qrMs);
-            qrMs = qrTimeout || 20000; // shorter subsequent qrs
-        };
-        genPairQR();
-    });
-    ws.on('CB:notification,type:companion_reg_refresh', (node) => {
-        if (creds.me) {
-            return;
-        }
-        const hasRefreshChild = Boolean(getBinaryNodeChild(node, 'companion_reg_refresh') || getBinaryNodeChild(node, 'pair-device-rotate-qr'));
-        if (!hasRefreshChild) {
-            return;
-        }
-        creds.advSecretKey = randomBytes(32).toString('base64');
-        ev.emit('creds.update', { advSecretKey: creds.advSecretKey });
-        refreshPairingQR?.();
-    });`
   },
   {
     id: 'messages-recv-link-code-companion-reg-stage-guard',
@@ -256,19 +43,6 @@ export const PATCHES = [
                     logger.debug({ id: node.attrs.id, stage: linkCodeCompanionReg?.attrs?.stage }, 'skipping non-primary_hello link_code_companion_reg notification');
                     break;
                 }`
-  },
-  {
-    id: 'messages-recv-send-message-ack-pre-login',
-    relPath: path.join('Socket', 'messages-recv.js'),
-    marker: 'const meId = authState.creds.me?.id;',
-    find: `    const sendMessageAck = async (node, errorCode) => {
-        const stanza = buildAckStanza(node, errorCode, authState.creds.me.id);`,
-    replace: `    const sendMessageAck = async (node, errorCode) => {
-        const meId = authState.creds.me?.id;
-        if (node.tag === 'message' && !meId) {
-            throw new Boom('cannot ack a message before creds.me is set');
-        }
-        const stanza = buildAckStanza(node, errorCode, meId);`
   },
   {
     id: 'validate-connection-configure-successful-pairing-registered',

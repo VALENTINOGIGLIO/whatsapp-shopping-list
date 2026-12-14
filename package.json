@@ -15,7 +15,7 @@
     "prestart": "node scripts/patch-baileys.mjs"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "7.0.2",
+    "@whiskeysockets/baileys": "7.2.1",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "firebase-admin": "^12.1.0",

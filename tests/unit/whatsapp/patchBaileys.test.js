@@ -22,7 +22,7 @@ describe('Unit Test: Baileys Pairing Patch', () => {
     assert.equal(first.ok, true);
     assert.equal(second.ok, true);
     assert.equal(second.applied.length, 0);
-    assert.equal(second.alreadyPatched.length, 6);
+    assert.equal(second.alreadyPatched.length, 4);
   });
 
   it('encodes Buffer.alloc(1) link_code_pairing_nonce as 1-byte 0x00 instead of ascii token', () => {
