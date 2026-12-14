@@ -193,7 +193,7 @@ export function createWebServer(options = {}) {
       console.log('🔄 [Reconnect] Forzando logout e riconnessione...');
 
       if (typeof client.clearAuthState === 'function' && typeof client.initialize === 'function') {
-        await client.clearAuthState();
+        await client.clearAuthState({ clearRemoteSnapshot: true });
         client.initialize({ forceFresh: true }).catch((e) => {
           console.error('🔄 [Reconnect] Errore durante initialize:', e.message);
         });

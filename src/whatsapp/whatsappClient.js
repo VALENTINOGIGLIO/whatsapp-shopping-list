@@ -13,6 +13,7 @@ import { FirestoreAdapter } from '../db/FirestoreAdapter.js';
 import { MessageParser } from '../domain/MessageParser.js';
 import { CommandType } from '../domain/CommandType.js';
 import { useFirestoreAuthState } from './FirestoreAuthState.js';
+import { AuthSnapshotStore } from './AuthSnapshotStore.js';
 import qrcode from 'qrcode';
 import { createWebServer } from '../web/server.js';
 import { fileURLToPath } from 'url';
@@ -123,6 +124,16 @@ export class WhatsAppClientWrapper {
     this.lastPairing = null;
     this._qrCount = 0;
     this.baileysPatched = verifyBaileysPatched().patched;
+    this._snapshotCollection = options.snapshotCollection || 'whatsapp_auth_snapshot';
+    this._snapshotStore = options.snapshotStore || new AuthSnapshotStore({
+      db: options.snapshotDb || null,
+      collectionName: this._snapshotCollection,
+      localAuthDir: this.localAuthDir
+    });
+    this._snapshotDebounceMs = options.snapshotDebounceMs ?? 60000;
+    this._snapshotReadyDelayMs = options.snapshotReadyDelayMs ?? 5000;
+    this._snapshotTimer = null;
+    this._snapshotPeriodicTimer = null;
 
     if (this.client) {
       this.client.on('qr', (qr) => {
@@ -157,6 +168,56 @@ export class WhatsAppClientWrapper {
     }
   }
 
+  async _ensureSnapshotDb() {
+    if (this._snapshotStore.db) return this._snapshotStore.db;
+    const allowFirestore = process.env.USE_FIRESTORE === 'true' || Boolean(process.env.FIREBASE_SERVICE_ACCOUNT);
+    if (!allowFirestore) return null;
+    if (this.shoppingListService?.db && typeof this.shoppingListService.db._getDb === 'function') {
+      try {
+        const db = await this.shoppingListService.db._getDb();
+        if (db && typeof db.collection === 'function') {
+          this._snapshotStore.setDb(db);
+          return db;
+        }
+      } catch (err) {
+        console.warn('⚠️ [AuthSnapshot] Could not get Firestore db:', err.message);
+      }
+    }
+    return null;
+  }
+
+  _clearSnapshotTimers() {
+    if (this._snapshotTimer) {
+      clearTimeout(this._snapshotTimer);
+      this._snapshotTimer = null;
+    }
+    if (this._snapshotPeriodicTimer) {
+      clearInterval(this._snapshotPeriodicTimer);
+      this._snapshotPeriodicTimer = null;
+    }
+  }
+
+  _scheduleSnapshotSave(delayMs = this._snapshotDebounceMs) {
+    if (this._isShuttingDown) return;
+    if (this._snapshotTimer) clearTimeout(this._snapshotTimer);
+    this._snapshotTimer = setTimeout(() => {
+      this._snapshotTimer = null;
+      this.flushAuthSnapshot().catch(() => {});
+    }, delayMs);
+    this._snapshotTimer.unref?.();
+  }
+
+  async flushAuthSnapshot({ force = false } = {}) {
+    await this._saveCredsQueue.catch(() => {});
+    await this._ensureSnapshotDb();
+    const res = await this._snapshotStore.saveSnapshot({ force });
+    if (res.saved) {
+      console.log(`💾 [AuthSnapshot] Saved ${res.fileCount} files (${res.gzipBytes} B gzip) to Firestore`);
+      this._logEvent(`Snapshot saved (${res.fileCount} files, ${res.gzipBytes}B)`);
+    }
+    return res;
+  }
+
   async shutdown(signal = 'SIGTERM') {
     console.log(`🛑 [WhatsApp] Received ${signal}, shutting down gracefully...`);
     this._isShuttingDown = true;
@@ -167,6 +228,10 @@ export class WhatsAppClientWrapper {
     if (this._qrTimer) {
       clearTimeout(this._qrTimer);
       this._qrTimer = null;
+    }
+    this._clearSnapshotTimers();
+    if (this.status === 'READY' || this._snapshotStore.hasLocalPairedCreds()) {
+      await this.flushAuthSnapshot().catch(() => {});
     }
     if (this.sock) {
       try {
@@ -234,6 +299,7 @@ export class WhatsAppClientWrapper {
       baileysPatched: this.baileysPatched,
       qrCount: this._qrCount,
       lastPairing: this.lastPairing,
+      snapshot: this._snapshotStore.getStats(),
       recentEvents: [...this.recentEvents]
     };
   }
@@ -308,7 +374,7 @@ export class WhatsAppClientWrapper {
           this._reconnectTimer = null;
         }
         this._logEvent(`Pairing requested (***${phoneLast4}): resetting auth and opening fresh socket`);
-        await this.clearAuthState();
+        await this.clearAuthState({ clearRemoteSnapshot: true });
         await this.initialize({ forceFresh: true });
 
         const ready = await this._waitForQrReady(15000);
@@ -606,9 +672,10 @@ export class WhatsAppClientWrapper {
     return undefined;
   }
 
-  async clearAuthState() {
+  async clearAuthState({ clearRemoteSnapshot = false } = {}) {
     this.qrCode = null;
     this.qrCodeDataURL = null;
+    this._clearSnapshotTimers();
 
     if (process.env.USE_FIRESTORE_AUTH === 'true') {
       let db = this._authDb;
@@ -649,6 +716,14 @@ export class WhatsAppClientWrapper {
         this._logEvent(`Cleared local ${this.localAuthDir}`);
       } catch (e) {
         console.warn('⚠️ [Auth] Could not remove local auth dir:', e.message);
+      }
+    }
+
+    if (clearRemoteSnapshot) {
+      await this._ensureSnapshotDb();
+      const res = await this._snapshotStore.clearSnapshot();
+      if (res.cleared) {
+        this._logEvent('Cleared remote auth snapshot');
       }
     }
   }
@@ -699,8 +774,14 @@ export class WhatsAppClientWrapper {
     }
 
     if (!state) {
-      this.authStorage = 'local';
-      console.log('📁 [Auth] Using Local Files to save WhatsApp session');
+      await this._ensureSnapshotDb();
+      const restored = await this._snapshotStore.restoreIfMissing();
+      if (restored.restored) {
+        console.log(`📦 [AuthSnapshot] Restored ${restored.fileCount} auth files from Firestore (${restored.gzipBytes} B)`);
+        this._logEvent(`Snapshot restored (${restored.fileCount} files)`);
+      }
+      this.authStorage = this._snapshotStore.db ? 'local+snapshot' : 'local';
+      console.log(`📁 [Auth] Using ${this.authStorage} to save WhatsApp session`);
       const auth = await this._useMultiFileAuthState(this.localAuthDir);
       state = auth.state;
       saveCreds = auth.saveCreds;
@@ -739,7 +820,12 @@ export class WhatsAppClientWrapper {
 
     const safeSaveCreds = () => {
       this._saveCredsQueue = this._saveCredsQueue
-        .then(() => saveCreds())
+        .then(async () => {
+          await saveCreds();
+          if (this.status === 'READY' || sock.authState?.creds?.account || sock.authState?.creds?.registered) {
+            this._scheduleSnapshotSave(this._snapshotDebounceMs);
+          }
+        })
         .catch((err) => {
           console.error('⚠️ [Auth] saveCreds error:', err.message);
         });
@@ -821,7 +907,7 @@ export class WhatsAppClientWrapper {
 
         if (isLoggedOut || (hasIncompletePairing && !isRestartRequired)) {
           this._reconnectAttempts = 0;
-          await this.clearAuthState();
+          await this.clearAuthState({ clearRemoteSnapshot: isLoggedOut });
           if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
           this._reconnectTimer = setTimeout(() => {
             this.initialize().catch(err => {
@@ -855,6 +941,15 @@ export class WhatsAppClientWrapper {
         this.qrCodeDataURL = null;
         this._logEvent('READY');
         console.log('✅ [WhatsApp] Connected successfully!');
+        this._scheduleSnapshotSave(this._snapshotReadyDelayMs);
+        if (!this._snapshotPeriodicTimer) {
+          this._snapshotPeriodicTimer = setInterval(() => {
+            if (this.status === 'READY') {
+              this.flushAuthSnapshot().catch(() => {});
+            }
+          }, 10 * 60 * 1000);
+          this._snapshotPeriodicTimer.unref?.();
+        }
       }
     });
 
